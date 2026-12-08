@@ -16,25 +16,33 @@ endif
 
 ifneq ($(filter $(NAME),$(CUTE_FIXTURE_TESTS)),)
 CUTE_FIXTURE_DIR ?= $(CURDIR)/build
-INC_DIR += $(CUTE_FIXTURE_DIR)
+fixture_dir := $(CUTE_FIXTURE_DIR)
 CFLAGS += -ffp-contract=off -fno-tree-vectorize -fno-tree-slp-vectorize
 endif
 
 ifeq ($(NAME),mxint4_projection_evu_test)
 MXINT4_FIXTURE_DIR ?= $(CURDIR)/build
-INC_DIR += $(MXINT4_FIXTURE_DIR)
+fixture_dir := $(MXINT4_FIXTURE_DIR)
 CFLAGS += -ffp-contract=off -fno-tree-vectorize -fno-tree-slp-vectorize
 endif
 
 ifeq ($(NAME),fp8_matrix_evu_test)
 FP8_MATRIX_FIXTURE_DIR ?= $(CURDIR)/build
-INC_DIR += $(FP8_MATRIX_FIXTURE_DIR)
+fixture_dir := $(FP8_MATRIX_FIXTURE_DIR)
 CFLAGS += -ffp-contract=off -fno-tree-vectorize -fno-tree-slp-vectorize
 endif
 
 ifneq ($(filter $(NAME),silu_gate_evu_test native_hidden_norm_evu_test fp8_kblocks_evu_test),)
 QWEN_FIXTURE_DIR ?= $(CURDIR)/build
-INC_DIR += $(QWEN_FIXTURE_DIR)
+fixture_dir := $(QWEN_FIXTURE_DIR)
+endif
+
+ifneq ($(origin fixture_dir),undefined)
+INC_DIR += $(fixture_dir)
+# Same-named headers from different input directories produce different guest
+# objects and dependency files. Keep the usual build/NAME-ARCH.bin entry point.
+DST_DIR := $(DST_DIR)/fixture$(abspath $(fixture_dir))
+CFLAGS += -MP
 endif
 
 ifeq ($(NAME),vector_memory_path_evu_test)
