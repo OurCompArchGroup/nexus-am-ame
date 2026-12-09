@@ -22,5 +22,10 @@ make -C tests/evu ARCH=riscv64-xs TOOLCHAIN=LLVM
 "$NOOP_HOME/build/emu" --diff "$EVU_REF" -i tests/evu/build/evu-ops-riscv64-xs.bin
 ```
 
-Each group prints PASS or FAIL. The [vector-add example](../../apps/evu-vector-add/main.c)
-shows how to use the returned VL for a short final vector.
+Each group prints PASS or FAIL. The separate [FP32 vector-add test](../evu-vector-add)
+uses the returned VL to process 150 elements and checks the ten guard elements after the output.
+
+```sh
+make -C tests/evu-vector-add ARCH=riscv64-xs TOOLCHAIN=LLVM
+"$NOOP_HOME/build/emu" --diff "$EVU_REF" -i tests/evu-vector-add/build/evu-vector-add-riscv64-xs.bin
+```
