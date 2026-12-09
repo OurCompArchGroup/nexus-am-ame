@@ -2,6 +2,8 @@
 
 This repository includes test cases for the Accelerator Matrix Extension (AME).
 
+For XSAI's optional EVU, see the [EVU tests](tests/evu).
+
 ## Get Started for Memory Images (Workloads)
 
 In this section, we demonstrate how to build memory images (`base_address = 0x80000000`) for simulation.
