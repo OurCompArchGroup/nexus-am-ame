@@ -34,6 +34,38 @@ static union {
   } \
 } while (0)
 
+static int test_fp32_add_tail(void) {
+  enum { count = 150, guards = 10 };
+  static float a[count] ALIGNED, b[count] ALIGNED, out[count + guards] ALIGNED;
+
+  for (size_t i = 0; i < count; i++) {
+    a[i] = (float)i;
+    b[i] = 1.0f;
+  }
+  for (size_t i = count; i < count + guards; i++) out[i] = -1.0f;
+  __asm__ volatile ("fence rw,rw" ::: "memory");
+
+  for (size_t i = 0; i < count;) {
+    size_t vl = xv_setvli(count - i, 0x10);  /* e32/m1 */
+    if (vl == 0 || vl > count - i) return 1;
+    XV_LOAD(1, a + i, 2);
+    XV_LOAD(2, b + i, 2);
+    XV_FADD(3, 1, 2, 2);
+    XV_STORE(3, out + i, 2);
+    i += vl;
+  }
+  EVU_SYNC();
+  __asm__ volatile ("fence rw,rw" ::: "memory");
+  for (size_t i = 0; i < count + guards; i++) {
+    float expected = i < count ? (float)(i + 1) : -1.0f;
+    if (out[i] != expected) {
+      printf("[EVU] fp32.add.tail failed at index %d\n", (int)i);
+      return 1;
+    }
+  }
+  return 0;
+}
+
 int test_arithmetic(void) {
   LOAD_PAIR(uint8_t, 0x00, 0, 0x7e, 0xff, 2, 3);
   CHECK("i8.add", 0x01, 0, 0, b, 0x80, 0x02);
@@ -77,5 +109,5 @@ int test_arithmetic(void) {
   } else {
     printf("[EVU] e4m3.mul.f32 SKIP (EVCAP bit 37 clear)\n");
   }
-  return 0;
+  return test_fp32_add_tail();
 }

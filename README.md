@@ -2,8 +2,7 @@
 
 This repository includes test cases for the Accelerator Matrix Extension (AME).
 
-For XSAI's optional EVU, see the [instruction tests](tests/evu)
-and the [FP32 vector-add test](tests/evu-vector-add).
+For XSAI's optional EVU, see the [EVU tests](tests/evu).
 
 ## Get Started for Memory Images (Workloads)
 
