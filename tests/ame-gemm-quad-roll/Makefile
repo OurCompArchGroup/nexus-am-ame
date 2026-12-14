@@ -27,6 +27,12 @@ precision_fp8e4m3 :=  8  8  8 12  0 0
 precision_fp16    := 16  9  9 12  0 0
 precision_bf16    := 16 10 10 12  0 0
 precision_tf32    := 32 11 11 12  0 0
+# Scale formats use their dedicated AME type codes and block sizes in K.
+precision_nvfp4      :=  4  5  5 12 0 0 16
+precision_mxfp4      :=  4  6  6 12 0 0 32
+precision_mxint4     :=  4 13 13 12 0 0 32
+precision_mxfp8e5m2  :=  8 14 14 12 0 0 32
+precision_mxfp8e4m3  :=  8 15 15 12 0 0 32
 
 precision := $(precision_$(GEMM_PRECISION))
 ifeq ($(precision),)
@@ -45,6 +51,7 @@ CPPFLAGS += -DGEMM_INPUT_BITS=$(word 1,$(precision))
 CPPFLAGS += -DGEMM_A_TYPE=$(word 2,$(precision)) -DGEMM_B_TYPE=$(word 3,$(precision))
 CPPFLAGS += -DGEMM_C_TYPE=$(word 4,$(precision))
 CPPFLAGS += -DGEMM_A_UNSIGNED=$(word 5,$(precision)) -DGEMM_B_UNSIGNED=$(word 6,$(precision))
+CPPFLAGS += -DGEMM_SCALE_GROUP=$(if $(word 7,$(precision)),$(word 7,$(precision)),0)
 CPPFLAGS += -DGEMM_RUNS=$(GEMM_RUNS) $(foreach option,$(binary_options),-D$(option)=$($(option)))
 
 config = m$(GEMM_M)-n$(GEMM_N)-k$(GEMM_K)-$(GEMM_PRECISION)-r$(GEMM_RUNS)-acc$(GEMM_ACCUMULATE)

@@ -10,7 +10,7 @@ Zames and Zmasync instructions. Build it with the AME LLVM toolchain.
 | --- | --- | --- |
 | `GEMM_M`, `GEMM_N` | `256` each | Positive multiples of 128, set independently |
 | `GEMM_K` | `256` | Positive multiple of the selected precision's K step |
-| `GEMM_PRECISION` | `i8` | One of the 13 unscaled modes below |
+| `GEMM_PRECISION` | `i8` | One of the modes below |
 | `GEMM_RUNS` | `1` | `1` or `2` complete GEMM executions |
 | `GEMM_ACCUMULATE` | `0` | `0` initializes each ACC with `mzero`. `1` loads the existing C tile. |
 | `GEMM_TRANSPOSE_A` | `0` | `0` or `1` |
@@ -24,6 +24,11 @@ Zames and Zmasync instructions. Build it with the AME LLVM toolchain.
 | `i4us`, `i8us` | Unsigned | Signed | int32 |
 | `i4u`, `i8u` | Unsigned | Unsigned | int32 |
 | `fp8e4m3`, `fp8e5m2`, `fp16`, `bf16`, `tf32` | Selected format | Same format | fp32 |
+
+The block-scaled modes are `nvfp4` (K16), `mxfp4`, `mxint4`,
+`mxfp8e5m2` and `mxfp8e4m3` (K32). Each accumulates into FP32. Scale planes
+are row-major [M,K/group] and [N,K/group], independently of the data layouts.
+Each tile refill loads its scale plane within the timed interval.
 
 The numeric part of each integer mode is the width of both inputs. The
 accumulator uses 32-bit integer wraparound or FP32 round-to-nearest-even,
@@ -44,8 +49,8 @@ eight combinations of the transpose flags.
 
 | Input format | Storage bits per element | Minimum K and step (elements) | Smallest GEMM |
 | --- | ---: | ---: | --- |
-| INT4 / UINT4 | 4 | 128 | 128×128×128 |
-| INT8 / UINT8 and both FP8 formats | 8 | 64 | 128×128×64 |
+| INT4 / UINT4, NVFP4, MXFP4, MXINT4 | 4 | 128 | 128×128×128 |
+| INT8 / UINT8, FP8 and MXFP8 | 8 | 64 | 128×128×64 |
 | FP16 / BF16 | 16 | 32 | 128×128×32 |
 | TF32 | 32 | 16 | 128×128×16 |
 
@@ -77,12 +82,14 @@ Rows along K contain an integer number of K segments. Rows along M or N
 contain an integer number of 128 elements, each at least 4 bits wide.
 The three matrices occupy
 `(M + N) * K * w / 8 + 4 * M * N` bytes. The image, test fixture, stack
-and runtime must fit the target RAM.
+and runtime must fit the target RAM. Block-scaled modes also use
+`(M + N) * K / group` bytes for scales.
 
 For a direct call, use separate matrix buffers with 64-byte-aligned base
 addresses. Call `matrix_configure()` once before
 `matrix_quad_roll(a, b, c)`. The call returns the elapsed kernel cycles
-and leaves the result in the supplied C buffer.
+and leaves the result in the supplied C buffer. Block-scaled builds take
+the two scale planes as additional arguments before `c`.
 
 ## Build and run
 
@@ -163,13 +170,15 @@ combined with distinct periodic masks along K. Unsigned operands use active
 values with the high bit set to exercise signedness. The expected element is
 `initial_C[row,col] + active_K * A_factor[row] * B_factor[col]`, where
 `active_K` counts the K positions enabled in both masks. The fixture
-computes this count once, builds repeating rows of expected 32-bit
+computes this count once. In block-scaled modes it counts active positions
+per K group and weights each count by its A and B scale. It builds repeating rows of expected 32-bit
 words, and compares all `M*N` elements after each run. Verification
 therefore takes a single linear pass over the output per run. In
 accumulation mode, each logical C element starts at
 `(row % 5)*16 + col % 7 + 1`. The floating-point fixture uses exact
-integers. Its build checks `6*K + 71 <= 2^24` so all intermediate sums
-fit the exact integer range of FP32.
+integers. The build bounds the intermediate sums by `6*K + 71` for
+unscaled modes and `54*K + 71` for block-scaled modes, both within the
+exact integer range of FP32.
 
 A passing image prints `verification=PASS` once per configured run and
 exits with a good trap. A mismatch reports the logical C index, expected

@@ -38,8 +38,27 @@ static inline uint32_t *c_tile(uint32_t *c, size_t m, size_t n) {
 
 #define TILE_TRANSFER(op, reg, address, stride) \
   asm volatile(op " " #reg ", (%0), %1" :: "r"(address), "r"(stride) : "memory")
+#if GEMM_SCALE_GROUP
+/* mlascale/mlbscale use the data TR number in rd. */
+#define TR_INDEX_tr0 "x0"
+#define TR_INDEX_tr1 "x1"
+#define TR_INDEX_tr2 "x2"
+#define TR_INDEX_tr3 "x3"
+#define LOAD_SCALE(funct7, reg, address) \
+  asm volatile(".insn r 0x2b, 1, " #funct7 ", " TR_INDEX_##reg ", %0, %1" \
+               :: "r"(address), "r"((size_t)GEMM_GROUPS) : "memory")
+#define LOAD_A(reg, m, k) do { \
+  TILE_TRANSFER(LOAD_A_OP, reg, a + a_offset(m, k), GEMM_A_STRIDE); \
+  LOAD_SCALE(0x40, reg, scale_a + (m) * GEMM_GROUPS + (k) / GEMM_SCALE_GROUP); \
+} while (0)
+#define LOAD_B(reg, k, n) do { \
+  TILE_TRANSFER(LOAD_B_OP, reg, b + b_offset(k, n), GEMM_B_STRIDE); \
+  LOAD_SCALE(0x48, reg, scale_b + (n) * GEMM_GROUPS + (k) / GEMM_SCALE_GROUP); \
+} while (0)
+#else
 #define LOAD_A(reg, m, k) TILE_TRANSFER(LOAD_A_OP, reg, a + a_offset(m, k), GEMM_A_STRIDE)
 #define LOAD_B(reg, k, n) TILE_TRANSFER(LOAD_B_OP, reg, b + b_offset(k, n), GEMM_B_STRIDE)
+#endif
 #define STORE_C(reg, m, n) TILE_TRANSFER(STORE_C_OP, reg, c_tile(c, m, n), GEMM_C_STRIDE)
 #if GEMM_ACCUMULATE
 #define INIT_C(reg, m, n) TILE_TRANSFER(LOAD_C_OP, reg, c_tile(c, m, n), GEMM_C_STRIDE)
@@ -54,6 +73,7 @@ static inline uint32_t *c_tile(uint32_t *c, size_t m, size_t n) {
  */
 static inline __attribute__((always_inline))
 void issue_group(const uint8_t *a, const uint8_t *b, uint32_t *c,
+                 GEMM_SCALE_PARAMETERS
                  size_t m, size_t n, size_t next_m, size_t next_n) {
   const size_t m1 = m + GEMM_TILE_MN;
   const size_t n1 = n + GEMM_TILE_MN;
@@ -130,7 +150,7 @@ static inline uint64_t read_cycle(void) {
   return cycle;
 }
 
-uint64_t matrix_quad_roll(const uint8_t *a, const uint8_t *b, uint32_t *c) {
+uint64_t matrix_quad_roll(const uint8_t *a, const uint8_t *b, GEMM_SCALE_PARAMETERS uint32_t *c) {
   asm volatile("msyncregreset sync0\n\tmfence" ::: "memory");
   uint64_t start = read_cycle();
 
@@ -143,7 +163,7 @@ uint64_t matrix_quad_roll(const uint8_t *a, const uint8_t *b, uint32_t *c) {
       next_m += 2 * GEMM_TILE_MN;
       next_n = 0;
     }
-    issue_group(a, b, c, m, n, next_m, next_n);
+    issue_group(a, b, c, GEMM_SCALE_ARGUMENTS m, n, next_m, next_n);
     m = next_m;
     n = next_n;
   }

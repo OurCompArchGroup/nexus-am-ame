@@ -15,7 +15,7 @@ enum {
 #define MAX_C_SEED ((A_ROW_PERIOD - 1) * 16 + B_ROW_PERIOD)
 
 /* Bounds for the fixture's exact-integer FP32 accumulation. */
-_Static_assert(!GEMM_OUTPUT_FLOAT || 6ull * GEMM_K + MAX_C_SEED <= (1u << 24),
+_Static_assert(!GEMM_OUTPUT_FLOAT || (GEMM_SCALE_GROUP ? 54ull : 6ull) * GEMM_K + MAX_C_SEED <= (1u << 24),
                "GEMM_K exceeds the bit-exact FP32 fixture range");
 
 static _Alignas(GEMM_TR_ROW_BYTES) uint8_t input_a[GEMM_INPUT_BYTES((size_t)GEMM_M * GEMM_K)];
@@ -39,9 +39,15 @@ static bool k_enabled(size_t k, unsigned period) {
 static uint32_t encode_input(int value) {
 #if GEMM_OUTPUT_FLOAT
   /* Exact encodings for the fixture magnitudes 0, 1, 2 and 3 (mcfg table 0). */
-#if GEMM_A_TYPE == 7
+#if GEMM_A_TYPE == 13
+  /* Stored signed nibble is in units of 1/4; its scale includes the factor 4. */
+  return (uint32_t)value & 15;
+#else
+#if GEMM_A_TYPE == 5 || GEMM_A_TYPE == 6
+  static const uint8_t magnitude[] = {0, 2, 4, 5};
+#elif GEMM_A_TYPE == 7 || GEMM_A_TYPE == 14
   static const uint8_t magnitude[] = {0, 0x3c, 0x40, 0x42};
-#elif GEMM_A_TYPE == 8
+#elif GEMM_A_TYPE == 8 || GEMM_A_TYPE == 15
   static const uint8_t magnitude[] = {0, 0x38, 0x40, 0x44};
 #elif GEMM_A_TYPE == 9
   static const uint16_t magnitude[] = {0, 0x3c00, 0x4000, 0x4200};
@@ -52,6 +58,7 @@ static uint32_t encode_input(int value) {
 #endif
   if (value < 0) return magnitude[-value] | (1u << (GEMM_INPUT_BITS - 1));
   return magnitude[value];
+#endif
 #else
   return (uint32_t)value;
 #endif
@@ -117,11 +124,38 @@ static uint32_t encode_output(int64_t value) {
 #endif
 }
 
+#if GEMM_SCALE_GROUP
+static _Alignas(64) uint8_t scale_a[GEMM_M * GEMM_GROUPS];
+static _Alignas(64) uint8_t scale_b[GEMM_N * GEMM_GROUPS];
+
+/* The two scale planes have different group patterns and repeat with the fixture rows. */
+static unsigned block_factor(size_t row, size_t group, bool b) {
+  size_t phase = row % (b ? B_ROW_PERIOD : A_ROW_PERIOD) + group * (b ? 2 : 1);
+  return phase % 3 == 0 ? (GEMM_A_TYPE == 5 ? 3 : 2) : 1;
+}
+
+static void initialize_scales(uint8_t *dst, size_t rows, bool b) {
+  for (size_t row = 0; row < rows; ++row) {
+    for (size_t group = 0; group < GEMM_GROUPS; ++group) {
+      unsigned factor = block_factor(row, group, b);
+      dst[row * GEMM_GROUPS + group] = GEMM_A_TYPE == 5 ? (factor == 1 ? 0x38 : 0x44)
+        : 127 + (GEMM_A_TYPE == 13 ? 2 : 0) + (factor == 2);
+    }
+  }
+}
+#endif
+
 static void prepare_output_patterns(void) {
+#if GEMM_SCALE_GROUP
+  unsigned active_per_group[GEMM_GROUPS] = {0};
+  for (size_t k = 0; k < GEMM_K; ++k)
+    active_per_group[k / GEMM_SCALE_GROUP] += k_enabled(k, A_K_PERIOD) && k_enabled(k, B_K_PERIOD);
+#else
   int64_t active = 0;
   for (size_t k = 0; k < GEMM_K; ++k) {
     active += k_enabled(k, A_K_PERIOD) && k_enabled(k, B_K_PERIOD);
   }
+#endif
   for (size_t i = 0; i < C_ROW_PERIOD; ++i) {
     for (size_t j = 0; j < GEMM_C_COLS; ++j) {
       size_t row = GEMM_TRANSPOSE_C ? j : i;
@@ -129,6 +163,11 @@ static void prepare_output_patterns(void) {
       int64_t seed = c_seed(row, col);
       int a = row_factor(row, A_ROW_PERIOD, GEMM_A_UNSIGNED);
       int b = row_factor(col, B_ROW_PERIOD, GEMM_B_UNSIGNED);
+#if GEMM_SCALE_GROUP
+      int64_t active = 0;
+      for (size_t g = 0; g < GEMM_GROUPS; ++g)
+        active += active_per_group[g] * block_factor(row, g, false) * block_factor(col, g, true);
+#endif
       expected_c[i][j] = encode_output(seed + active * a * b);
 #if GEMM_ACCUMULATE
       initial_c[i][j] = encode_output(seed);
@@ -171,6 +210,10 @@ int main(const char *args) {
                      A_ROW_PERIOD, A_K_PERIOD);
   initialize_operand(input_b, GEMM_N, !GEMM_TRANSPOSE_B, GEMM_B_UNSIGNED,
                      B_ROW_PERIOD, B_K_PERIOD);
+#if GEMM_SCALE_GROUP
+  initialize_scales(scale_a, GEMM_M, false);
+  initialize_scales(scale_b, GEMM_N, true);
+#endif
   prepare_output_patterns();
 
   printf("GEMM M=%d N=%d K=%d precision=%s C=%s tile=%dx%dx%d runs=%d "
@@ -181,7 +224,7 @@ int main(const char *args) {
 
   for (int run = 1; run <= GEMM_RUNS; ++run) {
     initialize_output();
-    uint64_t cycles = matrix_quad_roll(input_a, input_b, output_c);
+    uint64_t cycles = matrix_quad_roll(input_a, input_b, GEMM_SCALE_ARGUMENTS output_c);
     int failed = verify_output();
     printf("run %d kernel_cycles=%llu verification=%s\n", run,
            (unsigned long long)cycles, failed ? "FAIL" : "PASS");
