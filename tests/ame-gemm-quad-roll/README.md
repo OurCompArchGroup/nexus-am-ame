@@ -160,10 +160,13 @@ bring in the first K segment of the next output group if one exists.
 One release and acquire per execution covers the stores from all groups.
 
 Each run prints `kernel_cycles` from `rdcycle` around the entire dispatch
-through the final acquire. Configuration, fixture generation, the producer
-fence, and verification run outside the measured interval. Both runs
-reuse A and B, and the fixture restores C to the same initial state
-before each run. Each run has its own timing and verification result.
+through the final acquire. The build uses Python 3 to generate A, B,
+the scale planes and initial C directly in the RAM image. On a fresh emulator
+launch, the first kernel starts with cold matrix data. The program configures
+the matrix unit before timing and first accesses the matrix buffers inside
+the kernel. With two runs, the CPU verifies the first result and restores C
+before the repeat, which reuses the same A, B and scale addresses.
+Each run has its own timing and verification result.
 
 The fixture uses a small row factor for each logical A row and B column,
 combined with distinct periodic masks along K. Unsigned operands use active

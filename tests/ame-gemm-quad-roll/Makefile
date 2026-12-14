@@ -65,5 +65,17 @@ OBJDUMP_FLAGS ?= --mattr=+zames,+zmasync
 
 include $(AM_HOME)/Makefile.app
 
+OBJS += $(DST_DIR)/fixture.o
+image: $(DST_DIR)/fixture.o
+
+$(DST_DIR)/fixture.o: gen-fixture.py Makefile
+	@mkdir -p $(dir $@)
+	@python3 $< --m $(GEMM_M) --n $(GEMM_N) --k $(GEMM_K) \
+	  --bits $(word 1,$(precision)) --atype $(word 2,$(precision)) \
+	  --btype $(word 3,$(precision)) --ctype $(word 4,$(precision)) \
+	  --group $(or $(word 7,$(precision)),0) --acc $(GEMM_ACCUMULATE) \
+	  --ta $(GEMM_TRANSPOSE_A) --tb $(GEMM_TRANSPOSE_B) --tc $(GEMM_TRANSPOSE_C) > $@.s
+	@$(AS) $(ASFLAGS) -c -o $@ $@.s
+
 run-nemu run-emu: image
 .PHONY: run-nemu run-emu
