@@ -23,7 +23,7 @@ $(OUT)/kernels.o: $(BASE_OBJS) $(OPS_OBJS) $(XSAI_OBJS) $(OUT)/ggml-alloc.o
 	    -u ggml_nbytes -u __wrap_xsai_aligned_alloc $(if $(filter kernel,$(SCOPE)),-u am_kernel) \
 	    $(if $(filter dense,$(FIXTURE)),-u am_compare) --wrap=ggml_abort -o $@ $^
 
-$(OUT)/schedule.o: schedule.cpp
+$(OUT)/schedule.o: src/schedule.cpp
 $(OUT)/schedule.o: KCFLAGS += -DAM_KV_XSAI=$(if $(filter xsai,$(KV)),1,0)
 $(OUT)/schedule.o: KCFLAGS += -DAM_WEIGHT_FORMAT=$(if $(filter group,$(WEIGHTS)),0,$(if $(filter channel,$(WEIGHTS)),1,2)) '-DAM_WEIGHT_NAME="$(WEIGHTS)"' -DAM_EXPOSE_GLU=$(EXPOSE_GLU)
 $(OUT)/ggml-backend.o: $(GGML)/src/ggml-backend.cpp

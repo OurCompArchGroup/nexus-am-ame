@@ -114,7 +114,7 @@ TARGET := --target=riscv64-unknown-linux-gnu --sysroot=$(SYSROOT) --gcc-toolchai
           -ftls-model=local-exec -ffunction-sections -fdata-sections -MMD -MP
 KCFLAGS := $(TARGET) -march=rv64gcv_zfh_zvfh_zames_zmasync_zvl128b_zicbop_zihintpause \
            -O3 -gline-tables-only -DNDEBUG -D_GNU_SOURCE -I$(GGML)/include -I$(GGML)/src \
-           -I$(CPU) -I$(GGML) -I$(CURDIR) $(KCFLAGS_EXTRA)
+           -I$(CPU) -I$(GGML) -Iinclude $(KCFLAGS_EXTRA)
 AMFLAGS := $(TARGET) -march=rv64gc -O2 -ffreestanding -fno-builtin \
            -D__ISA_RISCV64__ -D__PLATFORM_XS__ -D__ARCH_RISCV64_XS \
            '-DARCH_H="arch/riscv64-xs.h"' '-DISA_H="riscv.h"' \
@@ -162,11 +162,11 @@ endif
 $(OUT)/native.o: $(LLAMA)/tools/llama-bench/llama-bench.cpp | $(OUT)
 	$(HOST_CXX) -std=c++17 -O3 -MMD -MP -DNDEBUG -DGGML_USE_CPU -Dmain=native_llama_bench \
 	    -I$(LLAMA)/include -I$(GGML)/include -I$(LLAMA)/common -I$(LLAMA)/vendor -c $< -o $@
-$(OUT)/export: export.cpp plan.h $(OUT)/native.o $(HOST_LIBS) | $(OUT)
+$(OUT)/export: host/export.cpp include/plan.h $(OUT)/native.o $(HOST_LIBS) | $(OUT)
 	@if test -f "$(HOST_BUILD)/CMakeCache.txt"; then \
 	    grep -Fxq "CMAKE_HOME_DIRECTORY:INTERNAL=$(abspath $(LLAMA))" "$(HOST_BUILD)/CMakeCache.txt" || \
 	    { echo 'HOST_BUILD was configured for a different LLAMA source directory' >&2; exit 1; }; fi
-	$(HOST_CXX) -std=c++17 -O2 -MMD -MP $(KCFLAGS_EXTRA) -I$(LLAMA)/include -I$(GGML)/include $< $(OUT)/native.o \
+	$(HOST_CXX) -std=c++17 -O2 -MMD -MP $(KCFLAGS_EXTRA) -Iinclude -I$(LLAMA)/include -I$(GGML)/include $< $(OUT)/native.o \
 	    -Wl,--wrap=llama_decode,--wrap=llama_model_load_from_file,--wrap=ggml_backend_sched_graph_compute_async \
 	    -Wl,--start-group $(HOST_LIBS) $(wildcard $(HOST_BUILD)/vendor/cpp-httplib/libcpp-httplib.a) \
 	    -Wl,--end-group -ldl -lm -pthread -o $@
@@ -177,18 +177,18 @@ $(OUT)/plan.bin: $(OUT)/export $(MODEL)
 	    -b $(PP) -ub $(PP) -t 1 -ngl 0 -nkvo 1 -fa 1 -ctk f16 -ctv f16 -r 1 --no-warmup --estimate-layers 0
 
 ifeq ($(FIXTURE),dense)
-$(OUT)/fixture.bin: oracle.py manifest.py $(OUT)/plan.bin
-	OPENBLAS_NUM_THREADS=1 python3 oracle.py $(WEIGHTS) $(OUT)/plan.bin $@ $(SCOPE)
+$(OUT)/fixture.bin: host/oracle.py host/manifest.py $(OUT)/plan.bin
+	OPENBLAS_NUM_THREADS=1 python3 -B host/oracle.py $(WEIGHTS) $(OUT)/plan.bin $@ $(SCOPE)
 $(OUT)/plan.o: $(OUT)/fixture.bin
 $(OUT)/bench.o: KCFLAGS += '-DAM_FIXTURE_SHA256="$(shell sha256sum "$(OUT)/fixture.bin" | cut -d" " -f1)"'
 $(OUT)/plan.o: AMFLAGS += '-DFIXTURE_FILE="$(OUT)/fixture.bin"'
 endif
-$(OUT)/plan.o: plan.S $(OUT)/plan.bin
-	$(CC) $(AMFLAGS) '-DPLAN_FILE="$(OUT)/plan.bin"' -c plan.S -o $@
+$(OUT)/plan.o: src/plan.S $(OUT)/plan.bin
+	$(CC) $(AMFLAGS) '-DPLAN_FILE="$(OUT)/plan.bin"' -c src/plan.S -o $@
 
 vpath %.S $(AM_HOME)/am/src/nemu/isa/riscv/boot
 vpath %.c $(AM_HOME)/am/src/noop/isa/riscv:$(AM_HOME)/am/src/noop/common:$(AM_HOME)/libs/klib/src
-$(OUT)/start.o: $(if $(filter 1,$(FIRMWARE)),firmware.S,start.S) | $(OUT)
+$(OUT)/start.o: $(if $(filter 1,$(FIRMWARE)),src/firmware.S,start.S) | $(OUT)
 	$(CC) $(AMFLAGS) -c $< -o $@
 $(filter-out $(OUT)/start.o,$(AM_OBJS)): $(OUT)/%.o: %.c | $(OUT)
 	$(CC) $(AMFLAGS) -c $< -o $@
@@ -198,9 +198,9 @@ $(OUT)/ggml.o: $(GGML)/src/ggml.c
 $(OUT)/ggml-quants.o: $(GGML)/src/ggml-quants.c
 $(OUT)/cpu-quants.o: $(CPU)/quants.c
 $(OUT)/riscv-quants.o: $(CPU)/arch/riscv/quants.c
-$(OUT)/runtime.o: runtime.c
+$(OUT)/runtime.o: src/runtime.c
 $(OUT)/bench.o: KCFLAGS += -ffreestanding -fbuiltin -DAM_PP=$(PP) -DAM_TG=$(TG) -DAM_WARMUP=$(WARMUP) -DAM_REPS=$(REPS)
-$(OUT)/bench.o: bench.c plan.h
+$(OUT)/bench.o: src/bench.c include/plan.h
 ifeq ($(FIXTURE),dense)
 $(OUT)/bench.o: $(OUT)/fixture.bin
 endif
@@ -209,13 +209,13 @@ $(filter-out $(OUT)/vec.o,$(BASE_OBJS)) $(OUT)/runtime.o $(OUT)/bench.o: | $(OUT
 $(OUT)/vec.o: $(CPU)/vec.cpp | $(OUT)
 	$(CXX) $(KCFLAGS) -std=c++17 -fno-exceptions -fno-rtti -c $< -o $@
 
-include ops.mk
+include mk/cpu.mk
 ifneq ($(filter-out model check-model,$(or $(MAKECMDGOALS),image)),)
-include xsai.mk
+include mk/xsai.mk
 endif
 
-$(NAME).elf: $(AM_OBJS) $(OUT)/plan.o $(OUT)/bench.o $(OUT)/runtime.o $(GUEST_LIBS) loader.ld
-	$(LD) -melf64lriscv --gc-sections --no-relax $(WRAPS) -T loader.ld \
+$(NAME).elf: $(AM_OBJS) $(OUT)/plan.o $(OUT)/bench.o $(OUT)/runtime.o $(GUEST_LIBS) src/loader.ld
+	$(LD) -melf64lriscv --gc-sections --no-relax $(WRAPS) -T src/loader.ld \
 	    -Map=$(NAME).map -o $@ --start-group $(filter %.o %.a,$^) \
 	    $(SYSROOT)/usr/lib/libm.a $(SYSROOT)/usr/lib/libc.a $(LIBGCC) --end-group
 $(NAME).bin: $(NAME).elf
@@ -243,7 +243,7 @@ check: check-model
 run: image model
 	"$(SIM)" $(RUN_FLAGS) $(if $(filter dense,$(FIXTURE)),--verify,--zero-matrix-stores) $(NAME).bin
 check: image model
-	python3 check.py $(PP) $(TG) xsai $(ROWS) $(WARMUP) $(REPS) \
+	python3 -B host/check.py $(PP) $(TG) xsai $(ROWS) $(WARMUP) $(REPS) \
 	    --weights $(WEIGHTS) --expose-glu $(EXPOSE_GLU) --kv $(KV) --blas $(PROVIDER)/xsai-blas.a \
 	    --scope $(SCOPE) --fixture $(FIXTURE) --workspace $(WORKSPACE) --fused-q8 $(FUSED_Q8) \
 	    --firmware $(FIRMWARE) "$(SIM)" $(RUN_FLAGS) $(NAME).bin
@@ -256,10 +256,12 @@ $(OUT)/.build-config: force-config | $(OUT)
 
 $(BASE_OBJS) $(AM_OBJS) $(OPS_OBJS) $(XSAI_OBJS) $(OUT)/ggml-alloc.o $(OUT)/runtime.o \
     $(OUT)/bench.o $(OUT)/native.o $(OUT)/export $(OUT)/plan.o $(OUT)/cmodel-isa.bin: \
-    $(OUT)/.build-config Makefile xsai.mk ops.mk
-$(OUT)/manifest.json $(OUT)/manifest.h &: manifest.py $(OUT)/plan.bin
-	python3 manifest.py $(OUT)/plan.bin $(OUT)/manifest.json $(OUT)/manifest.h
+    $(OUT)/.build-config Makefile mk/xsai.mk mk/cpu.mk
+$(OUT)/manifest.json $(OUT)/manifest.h &: host/manifest.py $(OUT)/plan.bin
+	python3 -B host/manifest.py $(OUT)/plan.bin $(OUT)/manifest.json $(OUT)/manifest.h
 $(OUT)/bench.o: $(OUT)/plan.bin $(OUT)/manifest.h $(OUT)/manifest.json
 $(OUT)/bench.o: KCFLAGS += -I$(OUT) '-DAM_KV="$(KV)"' '-DAM_FIXTURE="$(FIXTURE)"' -DAM_FUSED_Q8=$(FUSED_Q8)
 $(OUT)/bench.o: KCFLAGS += '-DAM_GRAPH_SHA256="$(shell sha256sum "$(OUT)/plan.bin" | cut -d" " -f1)"'
--include $(wildcard $(OUT)/*.d)
+ifneq ($(wildcard $(OUT)),)
+-include $(shell find "$(OUT)" -maxdepth 1 -name '*.d' -newer Makefile)
+endif
