@@ -226,9 +226,10 @@ image: $(NAME).bin
 plan: $(OUT)/plan.bin
 objects: $(BASE_OBJS) $(AM_OBJS)
 ifeq ($(SIM),)
-SIM := $(MODEL_SRC)/build/xsai-perf-sim
+SIM_TARGET := build/xsai-perf-sim
+SIM := $(MODEL_SRC)/$(SIM_TARGET)
 model:
-	$(MAKE) -C "$(MODEL_SRC)" CXX="$(HOST_CXX)" all
+	$(MAKE) -C "$(MODEL_SRC)" CXX="$(HOST_CXX)" MODEL="$(SIM_TARGET)" all
 else
 model:
 	@command -v "$(SIM)" >/dev/null || { echo "Simulator not found: $(SIM)" >&2; exit 1; }
