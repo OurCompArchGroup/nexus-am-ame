@@ -48,6 +48,7 @@ RTL_GEOMETRY = {
     "DefaultMatrixConfig": (128, 8),
     "DefaultMatrix2TopsConfig": (128, 4),
     "DefaultMatrix2TMxfpConfig": (128, 4),
+    "DefaultMatrix8TopsConfig": (128, 8),
     "DefaultMatrix2Tops64Config": (64, 4),
     "MinimalMatrixConfig": (64, 4),
 }
