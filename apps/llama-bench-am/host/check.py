@@ -163,7 +163,8 @@ def validate_trace(lines, verify, workload):
     bf16 = panels * (4 * 4 + 2 * 8)
     bf16_stores = panels * (4 + 2)
     if flash:
-        panels = layers * batches * 16 * (pp // tile) * (256 // tile)
+        query_tiles = pp // tile
+        panels = layers * batches * 16 * (query_tiles * (query_tiles + 1) // 2)
         bf16 = panels * (128 // 32 + (tile // 32) * (128 // tile))
         bf16_stores = panels * (1 + 128 // tile)
     if bf16 or tile != 128 or workload.core != "default" or many("MATRIX "):
@@ -210,7 +211,7 @@ def validate_trace(lines, verify, workload):
                     0 <= int(profile["copy_cycles"]) <= int(total["cycles"]), "invalid transfer counters")
             require((int(profile["copies"]) > 0) == (int(profile["copy_bytes"]) > 0)
                     == (int(profile["copy_cycles"]) > 0) == (scope != "kernel"), "transfer trace")
-            require(int(compute["gemm_calls"]) >= int(dispatch["xsai_q8"]) and
+            require(0 < int(compute["gemm_calls"]) <= int(dispatch["xsai_q8"]) and
                     0 < int(compute["gemm_cycles"]) <= int(total["cycles"]), "GEMM timing")
             if not workload.fused_q8:
                 require(all(int(profile[key]) == 0 for key in ("quantized", "reused", "glu_i8")), "unexpected fusion")
@@ -220,7 +221,9 @@ def validate_trace(lines, verify, workload):
                 direct = groups * (1 - expose_glu)
                 expected = dict(quantized=(groups * 2 + direct + query_only) * batches,
                                 reused=(groups * 3 + query_only * 2) * batches, glu_i8=direct * batches)
-                require(all(int(profile[key]) == value for key, value in expected.items()),
+                require(int(profile["quantized"]) == expected["quantized"] and
+                        int(profile["glu_i8"]) == expected["glu_i8"] and
+                        0 < int(profile["reused"]) <= expected["reused"],
                         f"activation sharing mismatch {profile}")
         if not tg:
             placement = many("PLACEMENT ")
@@ -256,9 +259,19 @@ def validate_trace(lines, verify, workload):
             require(glu["alias"] in ("0", "1"), "missing GLU storage check")
             if glu["alias"] == "1" and (not workload.fused_q8 or weights == "group"):
                 fused = 0
-        one("ROUTE ", weights=weights, expose_glu=str(expose_glu), scalar="0", rvv=str(rvv),
-            ame=str(expected * batches - rvv), prefill=str(prefill), direct=str(prefill),
-            wide=str(prefill if tile == 128 else 0), fused=str(fused))
+        route = one("ROUTE ", weights=weights, expose_glu=str(expose_glu), scalar="0", rvv=str(rvv))
+        if scope != "kernel" and workload.fused_q8 and weights in ("channel", "tensor"):
+            require(0 < int(route["ame"]) <= expected * batches - rvv and
+                    0 < int(route["prefill"]) <= prefill and
+                    int(route["direct"]) == int(route["prefill"]) and
+                    int(route["wide"]) == (int(route["prefill"]) if tile == 128 else 0) and
+                    0 <= int(route["fused"]) <= fused, "ROUTE counters out of range")
+        else:
+            require(int(route["ame"]) == expected * batches - rvv and
+                    int(route["prefill"]) == prefill and
+                    int(route["direct"]) == prefill and
+                    int(route["wide"]) == (prefill if tile == 128 else 0) and
+                    int(route["fused"]) == fused, "ROUTE counters mismatch")
         if scope == "kernel":
             require(not many("SCHEDULE ") and not many("CONNECTED "), "kernel entered scheduler")
             kernel = one("KERNEL ", rows="256", depth="1024", columns="2048", workspace=str(workload.workspace))

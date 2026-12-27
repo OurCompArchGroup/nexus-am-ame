@@ -329,6 +329,26 @@ extern "C" void am_schedule(ggml_tensor ** nodes, unsigned begin, unsigned end) 
     ggml_tensor * reads[cache_count]{};
     unsigned writes = 0;
     unsigned accesses = 0;
+    for (unsigned index = begin; index < end; ++index) {
+        auto * node = nodes[index];
+        if (node->op == GGML_OP_SET_ROWS) {
+            GGML_ASSERT(node->type == GGML_TYPE_F16 && node->view_src->type == GGML_TYPE_F16);
+            node->view_src->type = GGML_TYPE_BF16;
+            node->type = GGML_TYPE_BF16;
+        }
+        if (node->op == GGML_OP_ROPE || (node->view_src && node->view_src->type == GGML_TYPE_BF16)) {
+            GGML_ASSERT(!node->view_offs);
+            if (node->type == GGML_TYPE_F32) {
+                for (auto & stride : node->nb) {
+                    GGML_ASSERT(stride % sizeof(float) == 0);
+                    stride /= 2;
+                }
+            } else {
+                GGML_ASSERT(node->type == GGML_TYPE_F16 || node->type == GGML_TYPE_BF16);
+            }
+            node->type = GGML_TYPE_BF16;
+        }
+    }
 #if AM_DENSE
     load_fixture(nodes[begin]->src[0]);
     for (unsigned index = begin; index < end; ++index) {
