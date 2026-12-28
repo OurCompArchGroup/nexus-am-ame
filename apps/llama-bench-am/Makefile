@@ -26,13 +26,13 @@ endif
 PP ?= 256
 TG ?= $(if $(filter 128,$(PP)),1,0)
 HOST_CXX ?= c++
-WEIGHTS ?= group
+WEIGHTS ?= channel
 EXPOSE_GLU ?= 0
-KV ?= cpu
-SCOPE ?= layer
+KV ?= xsai
+SCOPE ?= model
 FIXTURE ?= zero
 WORKSPACE ?= 0
-FUSED_Q8 ?= 0
+FUSED_Q8 ?= 1
 ifeq ($(filter $(SCOPE),kernel op layer model),)
 $(error SCOPE must be kernel, op, layer or model)
 endif
@@ -75,7 +75,7 @@ GGML := $(LLAMA)/ggml
 CPU := $(GGML)/src/ggml-cpu
 ATTN ?= xsai
 CORE ?= default
-RTL_CONFIG ?= $(if $(filter default,$(CORE)),DefaultMatrixConfig)
+RTL_CONFIG ?= DefaultMatrix8TopsConfig
 ROWS ?= $(if $(filter minimal MinimalMatrixConfig DefaultMatrix2Tops64Config,$(CORE) $(RTL_CONFIG)),64,128)
 WARMUP ?= 0
 REPS ?= 1
@@ -95,7 +95,7 @@ $(error BACKEND=xsai uses the scheduler; do not override ATTN)
 endif
 KCFLAGS_EXTRA := -DAM_XSAI -DAM_FIRMWARE=$(FIRMWARE) -DAM_SCOPE_$(SCOPE)=1 '-DAM_SCOPE="$(SCOPE)"' \
     -DAM_DENSE=$(if $(filter dense,$(FIXTURE)),1,0) -DAM_WORKSPACE=$(WORKSPACE) \
-    $(if $(filter 1,$(FUSED_Q8)),-DGGML_XSAI_FUSED_Q8)
+    $(if $(filter 1,$(FUSED_Q8)),-DGGML_XSAI_FUSED_Q8 -DGGML_XSAI_PROJECTIONS)
 ifeq ($(filter $(CORE),default minimal),)
 $(error CORE must be default or minimal)
 endif
