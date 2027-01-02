@@ -4,9 +4,6 @@
 #include "ggml-xsai/matmul.hpp"
 #include <xsai/memory.h>
 #include <xsai/gemm.hpp>
-#if AM_FIRMWARE
-#include <xsai/ame/tile.hpp>
-#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -89,7 +86,7 @@ constexpr unsigned cache_count = 2 * layers;
 constexpr unsigned projections = 7 * layers + 1;
 constexpr unsigned max_leaves = 1024;
 constexpr unsigned hash_size = 4096;
-constexpr size_t capacity = (AM_FIRMWARE ? 64u : 864u) << 20;
+constexpr size_t capacity = (AM_PRELOAD_MIB == 1024 ? 64u : 864u) << 20;
 ggml_backend_buffer_t kv_buffers[cache_count];
 unsigned routes[4], direct, fused, wide, prefill;
 unsigned weight_count, reuses, quantizations, glu_codes;
@@ -294,12 +291,6 @@ extern "C" void am_gemm_sample(uint64_t elapsed, size_t scratch) {
 }
 
 extern "C" void am_init(void * base, size_t bytes) {
-#if AM_FIRMWARE
-    const auto hardware = xsai::ame::Capacity::current();
-    printf_("FIRMWARE rows=%lu row_bytes=%lu acc_bytes=%lu\n",
-            hardware.rows, hardware.row_bytes, hardware.accumulator_element_bytes());
-    GGML_ASSERT(xsai::ame::Q8Tile<64>::fits<int8_t>(hardware));
-#endif
     GGML_ASSERT(xsai_pool_init(XSAI_POOL_BAREMETAL, capacity) == 0);
     auto * registry = ggml_backend_xsai_reg();
     GGML_ASSERT(ggml_backend_reg_dev_count(registry) == 1);
@@ -329,6 +320,9 @@ extern "C" void am_schedule(ggml_tensor ** nodes, unsigned begin, unsigned end) 
     ggml_tensor * reads[cache_count]{};
     unsigned writes = 0;
     unsigned accesses = 0;
+    // Native BF16 attention requires the 128-row PP256 path. Otherwise
+    // preserve the exported FP32 query and FP16 KV format.
+#if AM_TILE == 128 && AM_KV_XSAI && AM_PP == 256
     for (unsigned index = begin; index < end; ++index) {
         auto * node = nodes[index];
         if (node->op == GGML_OP_SET_ROWS) {
@@ -349,6 +343,7 @@ extern "C" void am_schedule(ggml_tensor ** nodes, unsigned begin, unsigned end) 
             node->type = GGML_TYPE_BF16;
         }
     }
+#endif
 #if AM_DENSE
     load_fixture(nodes[begin]->src[0]);
     for (unsigned index = begin; index < end; ++index) {
@@ -559,9 +554,16 @@ extern "C" void am_release() {
     GGML_ASSERT(count == 5 || count == 1);
 #endif
     const auto memory = xsai_pool_stats();
-#if AM_FIRMWARE
-    GGML_ASSERT(executed == 7 && routes[3] == 7 && direct == 7 && !wide && !cpu_cycles &&
-                !allocation_failures && gemm_calls == 7 && memory.peak_bytes <= capacity);
+    // Fused projections may share a GEMM. The host checks the exact graph,
+    // route and sample counts against the workload and the matched image.
+    GGML_ASSERT(executed && gemm_calls && !routes[1] &&
+                !allocation_failures && memory.capacity == capacity && memory.peak_bytes <= capacity);
+    GGML_ASSERT(direct == prefill && wide == (AM_TILE == 128 ? prefill : 0));
+#if defined(AM_SCOPE_layer) && AM_DENSE && AM_KV_XSAI
+    GGML_ASSERT(!cpu_cycles && prefill && routes[3] == prefill);
+#ifndef GGML_XSAI_FUSED_Q8
+    GGML_ASSERT(routes[3] == executed && gemm_calls == executed + fused * (AM_PP / AM_TILE - 1));
+#endif
 #endif
     while (count) {
         ggml_backend_sched_free(windows[--count].scheduler);

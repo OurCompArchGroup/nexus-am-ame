@@ -4,9 +4,8 @@ Replay a `llama-bench` graph on one RISC-V hart. The host exports the graph
 from Qwen3-0.6B metadata. The bare-metal scheduler runs it on `ggml-xsai`
 and the CPU, using a freestanding build of `xsai-blas`.
 
-Use a dense layer to check numerical accuracy and dispatch. Use the full
-zero-weight graph to estimate prefill cycles. Neither run loads trained
-weights, boots Linux or measures text generation.
+Use a dense layer to check numerical accuracy and dispatch. This does not
+load trained weights, boot Linux or measure text generation.
 
 ## Requirements
 
@@ -23,14 +22,16 @@ Python 3 and NumPy. The default metadata file is
 source env.sh
 set -eo pipefail
 mkdir -p build
+app=nexus-am/apps/llama-bench-am
 for fmt in channel tensor group; do
-    make -j8 llama-bench-am WEIGHTS="$fmt" 2>&1 | tee "build/layer-$fmt.log"
+    make -j8 -C "$app" check PP=256 TG=0 SCOPE=layer FIXTURE=dense WEIGHTS="$fmt" \
+        RTL_CONFIG=DefaultMatrix2TopsConfig 2>&1 | tee "build/layer-$fmt.log"
 done
 ```
 
-The parent target selects `PP=256 TG=0 KV=xsai SCOPE=layer FIXTURE=dense`
-with no warm-up and one repetition. The three weight formats differ in
-where they apply a scale:
+The app and parent target default to `PP=256 TG=0 KV=xsai SCOPE=model
+FIXTURE=zero`. Select the dense layer explicitly. The three weight formats
+differ in where they apply a scale:
 
 | `WEIGHTS` | Scale granularity |
 | --- | --- |
@@ -43,28 +44,27 @@ runs with `--verify`. Check `DIFF` for numerical errors, `SCHEDULE` for graph
 splits, and `COMPUTE` and `ROUTE` for actual GEMM dispatch. Look for the final
 `llama-bench-am PASS`; a successful simulator exit alone does not prove AME ran.
 
-The default `MATRIX` record should show `rows=128 core=DefaultMatrixConfig`
-and `pe=8` (an 8×8 array). `ROWS` sets the BLAS tile size. Changing it to 64
-does not select different hardware. `DefaultMatrix2TopsConfig` uses a 4×4 array.
+The app defaults to `DefaultMatrix2TopsConfig` (`MATRIX`: `rows=128 pe=4`).
+The parent wrapper may pass a different preset; specify it explicitly there.
+`ROWS` sets the software tile, not the physical row count. Dense replay
+includes reference work inside the measured interval (including an extra
+V projection when checking the direct V write). Do not use it to rank
+optimized implementations by throughput.
 
-## Replay all 28 layers
+## Recheck the layer logs offline
 
 Keep the layer logs and build directories from the previous step:
 
 ```bash
 app=nexus-am/apps/llama-bench-am
-make -j8 -C "$app" check PP=256 TG=0 RTL_CONFIG=DefaultMatrixConfig ROWS=128 \
-    KV=xsai WEIGHTS=channel SCOPE=model FIXTURE=zero WARMUP=0 REPS=1 \
-    2>&1 | tee build/model.log
-python3 -B "$app/host/test_replay.py" build/layer-{channel,tensor,group}.log build/model.log
+python3 -B "$app/host/test_replay.py" --rtl-config DefaultMatrix2TopsConfig \
+    build/layer-{channel,tensor,group}.log
 ```
 
-The checker compares `--zero-matrix-stores` and `--verify` runs. Use the
-`MEASURE` cycles for the model graph, not the simulator total or host wall
-time. Estimated tokens/s = `256 × TPS_MHZ × 1,000,000 / model_cycles`.
-`TPS_MHZ` defaults to 2000. This is a simulation at an assumed clock, not
-a board measurement. Multiplying a single layer by 28 omits operations at
-the start and end of the graph.
+Use `MEASURE stage=pp256 part=layer` for layer cycles, not the simulator
+total or host wall time. Do not extrapolate full-model throughput. GEMM
+samples can differ from projection counts: shared projections bypass the
+generic GEMM path, and a panelized SwiGLU records one sample per panel.
 
 `host/test_replay.py` verifies artifact hashes and checks that corrupted
 timings, routes and numerical results are rejected. If you change the clock
@@ -79,16 +79,48 @@ paths to use other source trees or model metadata. `XSAI_PERF_SIM` selects
 a prebuilt simulator; the ISA check still needs `MODEL_SRC/tests/isa.S`.
 Do not run parallel builds in the same `OUT` directory.
 
-The firmware target supports only the following workload:
+## One bare-metal image
+
+The app always starts on hart 0. Other harts park before touching the stack,
+TLS or UART. `AM_BOOT` reports physical matrix geometry and the linked RAM
+window. `XSAI llama-bench-am PASS` is the single guest completion line,
+after the workload and KV checks. The host still checks the simulator trap,
+matrix counters and workload independently.
+
+Remove `FIRMWARE=0` or `FIRMWARE=1` from old commands and the environment.
+Both are rejected so that an old recipe cannot silently change the memory
+layout. For the old dense smoke workload use `SCOPE=layer FIXTURE=dense
+ROWS=64 FUSED_Q8=0` on a compatible target. `FUSED_Q8=1` (default) enables
+activation sharing and eligible projection fast paths; `0` disables them,
+not AME. Use a `ggml-xsai` revision supporting both paths.
+
+`PRELOAD_MIB` sets the linker RAM limit, device pool and simulator RAM
+together. The window starts at `0x80000000` and must cover the live arena
+and zero-filled regions, not just the bytes in the raw image.
+
+| Workload | Default MiB | Allowed MiB |
+| --- | ---: | --- |
+| `layer/dense` | 1024 | 1024 or 2048 |
+| `layer/zero`, `model/zero` (include the vocabulary head) | 2048 | 2048 |
+| `kernel`, `op` | 2048 | 1024 or 2048 if the workspace fits |
+
+The small layout has a 64 MiB device pool, the large one 864 MiB. Keep the
+same image, input, hardware preset and RAM window for a cross-platform check.
+Use the verified log and unchanged build directory from **Check one layer**:
 
 ```bash
-make -j8 -C nexus-am/apps/llama-bench-am image FIRMWARE=1 \
-    PP=256 TG=0 ROWS=64 KV=xsai FIXTURE=dense WEIGHTS=channel \
-    SCOPE=layer FUSED_Q8=0 EXPOSE_GLU=0 WARMUP=0 REPS=1
+python3 -B "$app/host/test_config.py" -v
+python3 -B "$app/host/test_replay.py" --loader-mib 1024 build/layer-channel.log
 ```
 
-This produces `build/*-firmware/llama-bench-am.bin` under the app directory.
-It does not upload the image or start hardware.
+`image` builds `build/*/llama-bench-am.bin`; `check` also runs PSIM. No
+command above uploads anything. Preflight rejects mismatched or legacy
+layouts and prints the verified binary path, SHA-256 and success marker.
+For an authorized Z1 run use that exact binary with `--zero-mib 1024
+--success 'XSAI llama-bench-am PASS'`. Append `--uart <log>` to the replay
+command to verify its receipt, timings and dispatch against PSIM. Without
+`--uart` the UART controls are synthetic, not hardware evidence. Omit
+`--loader-mib` for offline review of archived logs.
 
 ## Source layout
 

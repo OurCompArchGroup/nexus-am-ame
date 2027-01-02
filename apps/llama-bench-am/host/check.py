@@ -9,6 +9,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+BOOT = "AM_BOOT "
+PASS = "XSAI llama-bench-am PASS"
+BOOT_RECORDS = (BOOT, "FIRMWARE ", "PP256_BOOT ")
+FAILURES = ("CMODEL FAIL", "ggml_abort ", "PP256 FAIL", "assertion failed ", "abort", "llama-am check failed")
+
+
 @dataclass(frozen=True)
 class Workload:
     pp: int
@@ -28,14 +34,16 @@ class Workload:
     fused_q8: int = 0
     manifest_sha256: str = ""
     fixture_sha256: str = ""
-    firmware: int = 0
+    ram_mib: int = 2048
+    # Only offline replay of pre-unification logs overrides these records.
+    boot_prefix: str = BOOT
+    pass_line: str = PASS
 
 
 WINDOWS = ((0, 1), (72, 99), (99, 107), (974, 984), (984, 987))
 KV_BYTES = 256 * 1024 * 2
-RAM_START, RAM_END = 0x80000000, 0x100000000
-FIRMWARE_PASS = "XSAI PP256 dense channel PASS"
-TRACE = ("REPLAY ", "KV ", "GRAPH ", "MEASURE ", "ESTIMATE ", "SCHEDULE ", "DISPATCH ", "ROUTE ",
+RAM_START = 0x80000000
+TRACE = ("REPLAY ", "KV ", "KV_BITS ", "KV_DIRECT ", "GRAPH ", "MEASURE ", "ESTIMATE ", "SCHEDULE ", "DISPATCH ", "ROUTE ",
          "PLACEMENT ", "PROFILE ", "COMPUTE ", "CONNECTED ", "KERNEL ", "DIFF ", "CONFIG ", "GLU ", "FIXTURE ")
 
 
@@ -67,6 +75,12 @@ def simulator_core(flags, tile):
     require(core in RTL_GEOMETRY, f"unsupported RTL configuration: {core}")
     require(tile in (64, 128) and tile <= RTL_GEOMETRY[core][0], "invalid tile for RTL configuration")
     return core
+
+
+def check_ram(flags, preload_mib):
+    require(flags.count("--ram-mib") == 1, "expected one simulator RAM setting")
+    index = flags.index("--ram-mib") + 1
+    require(index < len(flags) and flags[index] == str(preload_mib), "simulator RAM mismatch")
 
 
 def run(command, verify, workload):
@@ -110,8 +124,7 @@ def validate_trace(lines, verify, workload):
         return found[0]
 
     banner = one("llama-bench-am Qwen3-0.6B Q8_0 single-hart --fake-like ", warmup=str(warmup), reps=str(reps))
-    require(not any("BAD trap" in line or line.startswith(("CMODEL FAIL", "ggml_abort ")) for line in lines),
-            "failure in trace")
+    require(not any("BAD trap" in line or line.startswith(FAILURES) for line in lines), "failure in trace")
     require(all(row.get("hart", "0") == "0" for _, row in rows), "unexpected hart")
     # M,K for Q,V,K,O,gate,up,down.
     shapes = [(2048, 1024), (1024, 1024), (1024, 1024), (1024, 2048),
@@ -119,16 +132,24 @@ def validate_trace(lines, verify, workload):
     batches = warmup + reps
     scope = workload.scope
     dense = workload.fixture == "dense"
-    require(len(many("FIRMWARE ")) == sum(line.strip() == FIRMWARE_PASS for line in lines) == workload.firmware,
-            "firmware signature mismatch")
-    if workload.firmware:
-        require(dense and scope == "layer" and weights == "channel" and workload.kv == "xsai"
-                and (tile, warmup, reps, expose_glu, workload.fused_q8) == (64, 0, 1, 0, 0),
-                "wrong firmware workload")
-        one("FIRMWARE ", rows="64", row_bytes="64", acc_bytes="4")
-        require([line.strip() for line in lines if line.startswith(("ROUTE ", FIRMWARE_PASS))][-1:] == [FIRMWARE_PASS]
-                and len(many("ROUTE ")) == 1,
-                "premature firmware completion")
+    require(workload.ram_mib in (1024, 2048), "invalid preload")
+    limit = RAM_START + (workload.ram_mib << 20)
+    require(len(many(BOOT_RECORDS)) == int(bool(workload.boot_prefix)), "unexpected boot record")
+    if workload.boot_prefix:
+        physical_rows = RTL_GEOMETRY.get(workload.core, (tile, None))[0]
+        require(tile <= physical_rows, "tile exceeds matrix capacity")
+        boot = one(workload.boot_prefix, rows=str(physical_rows), row_bytes="64", acc_bytes="4")
+        if workload.boot_prefix == BOOT:
+            require(boot.get("preload_mib") == str(workload.ram_mib), "wrong image preload")
+            one("KV_DIRECT ", mode="3")
+        records = TRACE + BOOT_RECORDS + ("XSAI ", "hart=0 GOOD trap", "CMODEL PASS")
+        events = [line.strip() for line in lines if line.startswith(records)]
+        require(events[0].startswith(workload.boot_prefix), "misplaced boot record")
+        if workload.pass_line:
+            require(len(events) >= 4 and [s for s in events if s.startswith("XSAI ")] == [workload.pass_line]
+                    and events[-3] == workload.pass_line and events[-2].startswith("hart=0 GOOD trap")
+                    and events[-1].startswith("CMODEL PASS"),
+                    "missing or misplaced completion")
     extended = scope != "layer" or dense
     if extended:
         require(pp == 256 and not tg and attention == "xsai" and weights and workload.manifest_sha256,
@@ -157,6 +178,24 @@ def validate_trace(lines, verify, workload):
         single = tail * batches if scope == "model" else [] if extended else tail + (shapes * batches + tail if tg else [])
         i8 += sum((columns // 64) * (depth // 64) for columns, depth in single)
         stores += sum(columns // 64 for columns, _ in single)
+    native_kv = tile == 128 and pp == 256 and workload.kv == "xsai"
+    if dense and scope == "layer" and native_kv:
+        # AM_DENSE retains the separate V projection as an oracle when the
+        # optimized backend also projects directly into the BF16 cache.
+        direct_v = bool(workload.fused_q8 and weights == "channel")
+        one("KV_DIRECT ", mode="3", keys=str(batches), values=str(batches if direct_v else 0))
+        bits = many("KV_BITS ")
+        require(len(bits) == 2 * batches and all(
+            row["value"] == str(index % 2) and row["count"] == "262144" and row["errors"] == "0"
+            and 0 < int(row["nonzero"]) <= 262144 and 0 <= int(row["digest"]) < 2**64
+            for index, row in enumerate(bits)), "KV differential")
+        if direct_v:
+            v_stores = batches * (pp // tile) * (1024 // tile)
+            i8 += v_stores * (1024 // 64)
+            stores += v_stores
+    elif workload.boot_prefix == BOOT and (not native_kv or not layers):
+        one("KV_DIRECT ", keys="0", values="0")
+        require(not many("KV_BITS "), "unexpected BF16 KV differential")
     # BF16 always uses 64x32x64 tiles, even on 128-row machines. Two
     # 16-head products: KQ (M=256,K=128), KQV (M=128,K=256).
     panels = batches * 16 * (pp // 64) if attention == "bf16" else 0
@@ -164,7 +203,8 @@ def validate_trace(lines, verify, workload):
     bf16_stores = panels * (4 + 2)
     if flash:
         query_tiles = pp // tile
-        panels = layers * batches * 16 * (query_tiles * (query_tiles + 1) // 2)
+        # Only the native two-panel path skips the fully masked upper tile.
+        panels = layers * batches * 16 * (3 if native_kv else query_tiles * (256 // tile))
         bf16 = panels * (128 // 32 + (tile // 32) * (128 // tile))
         bf16_stores = panels * (1 + 128 // tile)
     if bf16 or tile != 128 or workload.core != "default" or many("MATRIX "):
@@ -189,9 +229,9 @@ def validate_trace(lines, verify, workload):
             workspace=str(workload.workspace), fused_q8=str(workload.fused_q8), kv=workload.kv)
         for prefix in ("PROFILE ", "COMPUTE ", "DISPATCH ", "ROUTE "):
             require(len(many(prefix)) == len(stages), f"wrong count for {prefix}")
-        for profile, compute, dispatch in zip(many("PROFILE "), many("COMPUTE "), many("DISPATCH ")):
+        for profile, compute, dispatch, route in zip(many("PROFILE "), many("COMPUTE "), many("DISPATCH "), many("ROUTE ")):
             capacity = int(dispatch["capacity"])
-            require(capacity == (64 if workload.firmware else 864) << 20
+            require(capacity == (64 if workload.ram_mib == 1024 else 864) << 20
                     and 0 <= int(dispatch["live"]) <= int(dispatch["peak_bytes"]) <= capacity,
                     "device memory budget")
             unique = projections + (tail if scope == "model" or not extended else [])
@@ -211,9 +251,15 @@ def validate_trace(lines, verify, workload):
                     0 <= int(profile["copy_cycles"]) <= int(total["cycles"]), "invalid transfer counters")
             require((int(profile["copies"]) > 0) == (int(profile["copy_bytes"]) > 0)
                     == (int(profile["copy_cycles"]) > 0) == (scope != "kernel"), "transfer trace")
-            require(0 < int(compute["gemm_calls"]) <= int(dispatch["xsai_q8"]) and
-                    0 < int(compute["gemm_cycles"]) <= int(total["cycles"]), "GEMM timing")
-            if not workload.fused_q8:
+            # Q8_0 group weights bypass ActivationCache even when it is built.
+            # Panel SwiGLU records one route but one GEMM sample per panel.
+            panel_glu = weights == "group" or not workload.fused_q8
+            extra_calls = int(route["fused"]) * (pp // tile - 1) if panel_glu else 0
+            calls = sum(int(route[key]) for key in ("ame", "rvv", "scalar")) + extra_calls
+            require(0 < calls == int(compute["gemm_calls"]) <= int(dispatch["xsai_q8"]) + extra_calls,
+                    "GEMM count disagrees with routes")
+            require(0 < int(compute["gemm_cycles"]) <= int(total["cycles"]), "GEMM timing")
+            if panel_glu:
                 require(all(int(profile[key]) == 0 for key in ("quantized", "reused", "glu_i8")), "unexpected fusion")
             elif not tg:
                 groups = (27 if layers == 28 else layers) if weights in ("channel", "tensor") else 0
@@ -221,9 +267,10 @@ def validate_trace(lines, verify, workload):
                 direct = groups * (1 - expose_glu)
                 expected = dict(quantized=(groups * 2 + direct + query_only) * batches,
                                 reused=(groups * 3 + query_only * 2) * batches, glu_i8=direct * batches)
+                reused = int(profile["reused"])
                 require(int(profile["quantized"]) == expected["quantized"] and
                         int(profile["glu_i8"]) == expected["glu_i8"] and
-                        0 < int(profile["reused"]) <= expected["reused"],
+                        (0 < reused <= expected["reused"] if expected["reused"] else reused == 0),
                         f"activation sharing mismatch {profile}")
         if not tg:
             placement = many("PLACEMENT ")
@@ -245,7 +292,6 @@ def validate_trace(lines, verify, workload):
         replay = one("REPLAY ", graph_sha256=workload.graph_sha256)
         arena = int(replay["arena_base"], 16)
         arena_end = arena + int(banner["arena"])
-        limit = RAM_START + (1 << 30) if workload.firmware else RAM_END
         require(RAM_START < arena < arena_end <= limit, "invalid arena")
         require(not many("ESTIMATE ") and not many("GRAPH "), "invalid estimate in connected run")
         expected = len(projections) + (4 if scope == "model" else 0)
@@ -320,7 +366,7 @@ def validate_trace(lines, verify, workload):
             replay = one("REPLAY ", graph_sha256=workload.graph_sha256)
             arena = int(replay["arena_base"], 16)
             arena_end = arena + int(banner["arena"])
-            require(RAM_START < arena < arena_end <= RAM_END, "invalid graph arena")
+            require(RAM_START < arena < arena_end <= limit, "invalid graph arena")
             caches = many("KV ")
             require(workload.kv in ("xsai", "cpu") and len(caches) == 2 * len(stages), "KV trace")
             routes = many("ROUTE ")
@@ -357,7 +403,7 @@ def validate_trace(lines, verify, workload):
                               attention="flash" if flash else "bf16" if tokens > 1 and attention == "bf16" else "rvv")
         require(all(graph.get(key) == value for key, value in expected_graph.items()), "graph identity")
         pair = int(graph["K"], 16), int(graph["V"], 16)
-        require(all(RAM_START <= addr <= RAM_END - KV_BYTES and addr % 64 == 0 for addr in pair) and
+        require(all(RAM_START <= addr <= limit - KV_BYTES and addr % 64 == 0 for addr in pair) and
                 abs(pair[0] - pair[1]) >= KV_BYTES and (kv is None or kv == pair), "KV addresses")
         kv = pair
         if flash:
@@ -414,7 +460,7 @@ if __name__ == "__main__":
     parser.add_argument("--fixture", choices=("zero", "dense"), default="zero")
     parser.add_argument("--workspace", type=int, default=0)
     parser.add_argument("--fused-q8", type=int, choices=(0, 1), default=0)
-    parser.add_argument("--firmware", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--preload-mib", type=int, choices=(1024, 2048), required=True)
     parser.add_argument("simulator")
     parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -423,6 +469,7 @@ if __name__ == "__main__":
     command = [simulator, *args.args]
     require(len(command) >= 2 and not {"--verify", "--zero-matrix-stores"}.intersection(command), "simulator flags")
     core = simulator_core(args.args[:-1], args.tile)
+    check_ram(args.args[:-1], args.preload_mib)
     image = Path(command[-1])
     graph_hash = hashlib.sha256(image.with_name("plan.bin").read_bytes()).hexdigest() if args.weights else ""
     manifest_hash = ""
@@ -439,7 +486,8 @@ if __name__ == "__main__":
         fixture_hash = hashlib.sha256(fixture.read_bytes()).hexdigest()
     workload = Workload(args.pp, args.tg, args.attention, args.tile, args.warmup, args.reps, core,
                         args.weights, args.expose_glu, args.kv, graph_hash,
-                        args.scope, args.fixture, args.workspace, args.fused_q8, manifest_hash, fixture_hash, args.firmware)
+                        args.scope, args.fixture, args.workspace, args.fused_q8, manifest_hash, fixture_hash,
+                        args.preload_mib)
     if args.blas:
         artifacts.append(args.blas)
     hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in artifacts}

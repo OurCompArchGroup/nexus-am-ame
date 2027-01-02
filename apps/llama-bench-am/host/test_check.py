@@ -53,7 +53,7 @@ def check_mutations(lines, verify, workload):
 if __name__ == "__main__":
     log, graph = map(Path, sys.argv[1:])
     workload = Workload(256, 0, "xsai", 64, 1, 1, "minimal", "channel", 0, "xsai",
-                        hashlib.sha256(graph.read_bytes()).hexdigest())
+                        hashlib.sha256(graph.read_bytes()).hexdigest(), boot_prefix="", pass_line="")
     lines = log.read_text().splitlines()
     starts = [index for index, line in enumerate(lines) if line.startswith("REPLAY ")]
     require(len(starts) == 2, "expected two replay traces")

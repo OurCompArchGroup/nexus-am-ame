@@ -8,6 +8,8 @@ extern void (*__init_array_start[])(void), (*__init_array_end[])(void);
 extern int printf_(const char *, ...);
 extern void _halt(int) __attribute__((noreturn));
 extern void am_op(struct ggml_tensor *);
+extern void am_boot(void);
+extern void kv_report(void);
 #include "manifest.h"
 extern void am_init(void *base, size_t bytes);
 extern void am_schedule(struct ggml_tensor **nodes, unsigned begin, unsigned end);
@@ -239,15 +241,13 @@ int main(const char *args) {
     (void)args;
     __asm__ volatile("mv tp,%0\ncsrs mstatus,%1\ncsrwi vcsr,0"
                      :: "r"(__tls_start), "r"(0x2006600UL) : "memory");
+    am_boot();
     for (void (**p)(void) = __init_array_start; p != __init_array_end; ++p) (*p)();
     read_record(&header, sizeof header);
     CHECK(header.magic == PLAN_MAGIC && header.version == PLAN_VERSION);
-#if AM_FIRMWARE
     extern unsigned char _pmem_end[];
-    CHECK(header.arena_bytes <= (uintptr_t)_pmem_end - (uintptr_t)arena);
-#else
-    CHECK(header.arena_bytes <= UINT64_C(0x100000000) - (uintptr_t)arena);
-#endif
+    CHECK((uintptr_t)arena < (uintptr_t)_pmem_end &&
+          header.arena_bytes <= (uintptr_t)_pmem_end - (uintptr_t)arena);
     am_init(arena, header.arena_bytes);
     printf_("REPLAY graph_sha256=%s arena_base=%p\n", AM_GRAPH_SHA256, arena);
     printf_("CONFIG manifest=%s scope=%s fixture=%s workspace=%lu fused_q8=%d kv=%s\n",
@@ -257,8 +257,7 @@ int main(const char *args) {
     replay(AM_PP == 128 ? "pp128" : "pp256", AM_PP);
     if (AM_TG) replay("tg1", 1);
     CHECK(cursor == plan_end);
-#if AM_FIRMWARE
-    printf_("XSAI PP256 dense channel PASS\n");
-#endif
+    kv_report();
+    printf_("XSAI llama-bench-am PASS\n");
     return 0;
 }

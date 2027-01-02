@@ -75,17 +75,22 @@ GGML := $(LLAMA)/ggml
 CPU := $(GGML)/src/ggml-cpu
 ATTN ?= xsai
 CORE ?= default
-RTL_CONFIG ?= DefaultMatrix8TopsConfig
+RTL_CONFIG ?= DefaultMatrix2TopsConfig
 ROWS ?= $(if $(filter minimal MinimalMatrixConfig DefaultMatrix2Tops64Config,$(CORE) $(RTL_CONFIG)),64,128)
 WARMUP ?= 0
 REPS ?= 1
-FIRMWARE ?= 0
-ifeq ($(FIRMWARE),1)
-ifneq ($(BACKEND)-$(PP)-$(TG)-$(SCOPE)-$(FIXTURE)-$(WEIGHTS)-$(KV)-$(ROWS)-$(WARMUP)-$(REPS)-$(FUSED_Q8)-$(EXPOSE_GLU),xsai-256-0-layer-dense-channel-xsai-64-0-1-0-0)
-$(error FIRMWARE=1 requires XSAI PP256 TG0 dense channel layer, KV=xsai ROWS=64 WARMUP=0 REPS=1 FUSED_Q8=0 EXPOSE_GLU=0)
+ifneq ($(origin FIRMWARE),undefined)
+$(error FIRMWARE was removed; drop it and set PRELOAD_MIB=1024 or 2048 to match the loader)
 endif
-else ifneq ($(FIRMWARE),0)
-$(error FIRMWARE must be 0 or 1)
+# The dense layer fits both loaders. Keep the larger pool for the vocabulary
+# head and for kernels with a user-selected workspace unless explicitly sized.
+PRELOAD_MIB ?= $(if $(filter layer-dense,$(SCOPE)-$(FIXTURE)),1024,2048)
+ifeq ($(PRELOAD_MIB),1024)
+ifneq ($(filter model-zero layer-zero,$(SCOPE)-$(FIXTURE)),)
+$(error $(SCOPE)-$(FIXTURE) exceeds the 64 MiB pool; use PRELOAD_MIB=2048 only with a 2 GiB loader)
+endif
+else ifneq ($(PRELOAD_MIB),2048)
+$(error PRELOAD_MIB must be 1024 or 2048)
 endif
 ifeq ($(filter $(PP)-$(TG),128-1 128-0 256-0),)
 $(error use PP=128 TG=0/1 or PP=256 TG=0 with the fixed 256-slot KV)
@@ -93,16 +98,14 @@ endif
 ifneq ($(ATTN),xsai)
 $(error BACKEND=xsai uses the scheduler; do not override ATTN)
 endif
-KCFLAGS_EXTRA := -DAM_XSAI -DAM_FIRMWARE=$(FIRMWARE) -DAM_SCOPE_$(SCOPE)=1 '-DAM_SCOPE="$(SCOPE)"' \
+KCFLAGS_EXTRA := -DAM_XSAI -DAM_SCOPE_$(SCOPE)=1 '-DAM_SCOPE="$(SCOPE)"' \
+    -DAM_PRELOAD_MIB=$(PRELOAD_MIB) -DAM_TILE=$(ROWS) \
     -DAM_DENSE=$(if $(filter dense,$(FIXTURE)),1,0) -DAM_WORKSPACE=$(WORKSPACE) \
     $(if $(filter 1,$(FUSED_Q8)),-DGGML_XSAI_FUSED_Q8 -DGGML_XSAI_PROJECTIONS)
 ifeq ($(filter $(CORE),default minimal),)
 $(error CORE must be default or minimal)
 endif
-OUT := $(CURDIR)/build/pp$(PP)-tg$(TG)-xsai-fa-$(WEIGHTS)-m$(ROWS)-e$(EXPOSE_GLU)-kv-$(KV)-$(SCOPE)-$(FIXTURE)-ws$(WORKSPACE)-f$(FUSED_Q8)-w$(WARMUP)-r$(REPS)
-ifeq ($(FIRMWARE),1)
-OUT := $(OUT)-firmware
-endif
+OUT := $(CURDIR)/build/am-pp$(PP)-tg$(TG)-xsai-fa-$(WEIGHTS)-m$(ROWS)-e$(EXPOSE_GLU)-kv-$(KV)-$(SCOPE)-$(FIXTURE)-ws$(WORKSPACE)-f$(FUSED_Q8)-w$(WARMUP)-r$(REPS)-ram$(PRELOAD_MIB)
 NAME := $(OUT)/llama-bench-am
 CC := $(LLVM_HOME)/bin/clang
 CXX := $(LLVM_HOME)/bin/clang++
@@ -139,7 +142,7 @@ SIM_PROFILE := --rtl-config "$(RTL_CONFIG)"
 else
 SIM_PROFILE := --matrix-rows $(ROWS) $(if $(filter minimal,$(CORE)),--minimal-core)
 endif
-RUN_FLAGS := --ram-mib 2048 $(SIM_PROFILE) --live --limit $(LIMIT)
+RUN_FLAGS := --ram-mib $(PRELOAD_MIB) $(SIM_PROFILE) --live --limit $(LIMIT)
 
 $(OUT):
 	mkdir -p $@
@@ -186,9 +189,8 @@ endif
 $(OUT)/plan.o: src/plan.S $(OUT)/plan.bin
 	$(CC) $(AMFLAGS) '-DPLAN_FILE="$(OUT)/plan.bin"' -c src/plan.S -o $@
 
-vpath %.S $(AM_HOME)/am/src/nemu/isa/riscv/boot
 vpath %.c $(AM_HOME)/am/src/noop/isa/riscv:$(AM_HOME)/am/src/noop/common:$(AM_HOME)/libs/klib/src
-$(OUT)/start.o: $(if $(filter 1,$(FIRMWARE)),src/firmware.S,start.S) | $(OUT)
+$(OUT)/start.o: src/entry.S | $(OUT)
 	$(CC) $(AMFLAGS) -c $< -o $@
 $(filter-out $(OUT)/start.o,$(AM_OBJS)): $(OUT)/%.o: %.c | $(OUT)
 	$(CC) $(AMFLAGS) -c $< -o $@
@@ -215,7 +217,7 @@ include mk/xsai.mk
 endif
 
 $(NAME).elf: $(AM_OBJS) $(OUT)/plan.o $(OUT)/bench.o $(OUT)/runtime.o $(GUEST_LIBS) src/loader.ld
-	$(LD) -melf64lriscv --gc-sections --no-relax $(WRAPS) -T src/loader.ld \
+	$(LD) -melf64lriscv --gc-sections --no-relax $(WRAPS) --defsym=preload_mib=$(PRELOAD_MIB) -T src/loader.ld \
 	    -Map=$(NAME).map -o $@ --start-group $(filter %.o %.a,$^) \
 	    $(SYSROOT)/usr/lib/libm.a $(SYSROOT)/usr/lib/libc.a $(LIBGCC) --end-group
 $(NAME).bin: $(NAME).elf
@@ -247,15 +249,15 @@ check: image model
 	python3 -B host/check.py $(PP) $(TG) xsai $(ROWS) $(WARMUP) $(REPS) \
 	    --weights $(WEIGHTS) --expose-glu $(EXPOSE_GLU) --kv $(KV) --blas $(PROVIDER)/xsai-blas.a \
 	    --scope $(SCOPE) --fixture $(FIXTURE) --workspace $(WORKSPACE) --fused-q8 $(FUSED_Q8) \
-	    --firmware $(FIRMWARE) "$(SIM)" $(RUN_FLAGS) $(NAME).bin
+	    --preload-mib $(PRELOAD_MIB) "$(SIM)" $(RUN_FLAGS) $(NAME).bin
 
-CONFIG_KEYS := LLAMA BLAS LLVM_HOME RISCV SYSROOT MODEL HOST_BUILD HOST_CXX AM_HOME BACKEND PP TG ATTN ROWS WARMUP REPS WEIGHTS EXPOSE_GLU KV SCOPE FIXTURE WORKSPACE FUSED_Q8 FIRMWARE
+CONFIG_KEYS := LLAMA XSAI BLAS LLVM_HOME RISCV SYSROOT MODEL HOST_BUILD HOST_CXX AM_HOME BACKEND PP TG ATTN ROWS WARMUP REPS WEIGHTS EXPOSE_GLU KV SCOPE FIXTURE WORKSPACE FUSED_Q8 PRELOAD_MIB
 .PHONY: force-config
 $(OUT)/.build-config: force-config | $(OUT)
 	@printf '%s\n' $(foreach key,$(CONFIG_KEYS),'$(key)=$($(key))') > $@.tmp
 	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
-$(BASE_OBJS) $(AM_OBJS) $(OPS_OBJS) $(XSAI_OBJS) $(OUT)/ggml-alloc.o $(OUT)/runtime.o \
+$(BASE_OBJS) $(AM_OBJS) $(OPS_OBJS) $(XSAI_OBJS) $(EXTRA_OBJS) $(OUT)/ggml-alloc.o $(OUT)/runtime.o \
     $(OUT)/bench.o $(OUT)/native.o $(OUT)/export $(OUT)/plan.o $(OUT)/cmodel-isa.bin: \
     $(OUT)/.build-config Makefile mk/xsai.mk mk/cpu.mk
 $(OUT)/manifest.json $(OUT)/manifest.h &: host/manifest.py $(OUT)/plan.bin

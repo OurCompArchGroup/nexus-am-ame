@@ -10,11 +10,7 @@ $(error ROWS must be 64 or 128)
 endif
 PROVIDER_KEY := $(shell printf '%s\n' '$(abspath $(BLAS))' '$(LLVM_HOME)' '$(RISCV)' '$(ROWS)' | sha256sum | cut -c1-16)
 PROVIDER := $(OUT)/provider-$(PROVIDER_KEY)
-WRAPS := --wrap=ggml_abort --defsym=xsai_heap=1 --wrap=xsai_aligned_alloc \
-         --wrap=ggml_fp32_to_fp16_row --wrap=main
-ifeq ($(FIRMWARE),1)
-WRAPS += --defsym=xsai_firmware=1
-endif
+WRAPS := --wrap=ggml_abort --wrap=xsai_aligned_alloc --wrap=ggml_fp32_to_fp16_row
 XSAI_CORE_OBJS := $(addprefix $(OUT)/,schedule.o ggml-backend.o ggml-threading.o ggml-xsai.o matmul.o xsai-ops.o)
 XSAI_EXTRA_OBJS := $(addprefix $(OUT)/,attention.o attention-schedule.o divsplit-encode.o \
     divsplit-normalize.o projection-shared.o rowpeak.o kv-mode.o causal-mode.o flash-mode.o down-overlap.o)
@@ -33,7 +29,7 @@ $(OUT)/kernels.o: $(BASE_OBJS) $(OPS_OBJS) $(XSAI_OBJS) $(OUT)/ggml-alloc.o
 	    $(if $(filter dense,$(FIXTURE)),-u am_compare) --wrap=ggml_abort -o $@ $^
 
 $(OUT)/schedule.o: src/schedule.cpp
-$(OUT)/schedule.o: KCFLAGS += -DAM_KV_XSAI=$(if $(filter xsai,$(KV)),1,0)
+$(OUT)/schedule.o: KCFLAGS += -DAM_PP=$(PP) -DAM_KV_XSAI=$(if $(filter xsai,$(KV)),1,0)
 $(OUT)/schedule.o: KCFLAGS += -DAM_WEIGHT_FORMAT=$(if $(filter group,$(WEIGHTS)),0,$(if $(filter channel,$(WEIGHTS)),1,2)) '-DAM_WEIGHT_NAME="$(WEIGHTS)"' -DAM_EXPOSE_GLU=$(EXPOSE_GLU)
 $(OUT)/ggml-backend.o: $(GGML)/src/ggml-backend.cpp
 $(OUT)/ggml-threading.o: $(GGML)/src/ggml-threading.cpp
@@ -49,7 +45,7 @@ $(OUT)/kv-mode.o: $(XSAI)/kv_mode.cpp
 $(OUT)/causal-mode.o: $(XSAI)/causal_mode.cpp
 $(OUT)/flash-mode.o: $(XSAI)/flash_mode.cpp
 $(OUT)/down-overlap.o: $(XSAI)/down_overlap.cpp
-$(OUT)/boot.o: $(XSAI)/kv_boot.cpp
+$(OUT)/boot.o: src/boot.cpp
 $(OUT)/ggml_fp16.o: $(XSAI)/ggml_fp16.cpp
 
 XSAI_COMMON_FLAGS := -DXSAI_BLAS_HAS_XSAI_KERNELS -I$(XSAI) -I$(BLAS)/include \

@@ -1,5 +1,5 @@
 ENTRY(_start)
-MEMORY { ram (rwxa) : ORIGIN = 0x80000000, LENGTH = 2048M }
+MEMORY { ram (rwxa) : ORIGIN = 0x80000000, LENGTH = preload_mib * 1M }
 SECTIONS {
     . = ORIGIN(ram);
     .text : { KEEP(*(entry)) *(.text .text.*) } >ram
@@ -15,6 +15,7 @@ SECTIONS {
         *(.tdata .tdata.*)
     } >ram
     .tbss : { *(.tbss .tbss.*) } >ram
+    __zero_begin = ADDR(.tbss);
     .bss ALIGN(ADDR(.tbss) + SIZEOF(.tbss), 64) (NOLOAD) : {
         *(.bss .bss.* .sbss .sbss.* COMMON)
     } >ram
@@ -25,13 +26,13 @@ SECTIONS {
         _stack_pointer = .;
         _heap_start = .;
         __pool_begin = .;
-        . += DEFINED(xsai_firmware) ? 80M : (DEFINED(xsai_heap) ? 1056M : 128M);
+        . += LENGTH(ram) == 1024M ? 80M : 1056M;
         __pool_end = .;
         __scratch = .;
         . += 64M;
         __arena = .;
     } >ram
-    _pmem_end = ORIGIN(ram) + (DEFINED(xsai_firmware) ? 1024M : LENGTH(ram));
-    ASSERT(!DEFINED(xsai_firmware) || __arena + 820539392 <= _pmem_end, "PP256 exceeds firmware preload")
+    _pmem_end = ORIGIN(ram) + LENGTH(ram);
+    ASSERT(__arena + 820539392 <= _pmem_end, "PP256 exceeds preload")
     /DISCARD/ : { *(.eh_frame .eh_frame.* .comment) }
 }
